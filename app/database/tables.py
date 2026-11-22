@@ -38,6 +38,7 @@ class ProductRecord(Base):
     title: Mapped[str] = mapped_column(String(500))
     brand: Mapped[str | None] = mapped_column(String(200), nullable=True, index=True)
     category: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    currency: Mapped[str] = mapped_column(String(3), default="INR")
     current_price: Mapped[Decimal] = mapped_column(Numeric(12, 2))
     original_price: Mapped[Decimal | None] = mapped_column(
         Numeric(12, 2), nullable=True
@@ -79,9 +80,15 @@ class DiscoveryRunRecord(Base):
     sort_by: Mapped[str] = mapped_column(String(20))
     min_discount: Mapped[float] = mapped_column(Float, default=0.0)
     total_products_collected: Mapped[int] = mapped_column(Integer, default=0)
+    total_products_normalized: Mapped[int] = mapped_column(Integer, default=0)
     total_products_after_filtering: Mapped[int] = mapped_column(Integer, default=0)
     total_unique_products: Mapped[int] = mapped_column(Integer, default=0)
+    total_products_scored: Mapped[int] = mapped_column(Integer, default=0)
     total_deals: Mapped[int] = mapped_column(Integer, default=0)
+    normalization_issue_count: Mapped[int] = mapped_column(Integer, default=0)
+    normalization_diagnostics: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSON, nullable=True, default=list
+    )
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, index=True
@@ -110,6 +117,22 @@ class DealRecord(Base):
     deal_score: Mapped[float] = mapped_column(Float)
     score_breakdown: Mapped[dict[str, float]] = mapped_column(JSON)
     rank: Mapped[int] = mapped_column(Integer)
+    # Historical display values. ``product_snapshot`` is the source of truth for
+    # deal reads; the scalar columns support historical filtering/sorting.
+    product_snapshot: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
+    )
+    snapshot_category: Mapped[str | None] = mapped_column(
+        String(100), nullable=True, index=True
+    )
+    snapshot_currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    snapshot_discount_percentage: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+    snapshot_rating: Mapped[float | None] = mapped_column(Float, nullable=True)
+    snapshot_review_count: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow
     )

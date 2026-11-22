@@ -18,8 +18,8 @@ from app.exceptions import AppError
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # Local SQLite needs no manual migration for this MVP. PostgreSQL users can
-    # point DATABASE_URL at their server; create_all remains safe for new tables.
+    # create_all() creates new tables only; it does not alter an existing schema.
+    # Existing databases need the migration SQL documented in README.md.
     init_db()
     yield
 

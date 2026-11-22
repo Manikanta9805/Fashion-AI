@@ -19,6 +19,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.models.product import Product
 from app.pipeline.normalize import brand_key, normalize_category, normalize_size
+from app.pipeline.representative import prefer_product
 
 _TRACKING_KEYS = {
     "fbclid",
@@ -135,34 +136,6 @@ def _is_fuzzy_duplicate(left: Product, right: Product) -> bool:
     return True
 
 
-def _completeness_count(product: Product) -> int:
-    fields = (
-        product.brand,
-        product.category,
-        product.rating,
-        product.review_count,
-        product.available_sizes,
-        product.image_url,
-        product.original_price,
-    )
-    return sum(1 for value in fields if value not in (None, [], ""))
-
-
-def _preference_key(product: Product) -> tuple[int, float, float, int, float]:
-    return (
-        _completeness_count(product),
-        product.discount_percentage,
-        product.rating or 0.0,
-        product.review_count or 0,
-        -float(product.current_price),
-    )
-
-
-def _prefer(left: Product, right: Product) -> Product:
-    """Keep the richer / better-value representative of a duplicate pair."""
-    return right if _preference_key(right) > _preference_key(left) else left
-
-
 def deduplicate_products(products: Iterable[Product]) -> list[Product]:
     """Return unique products using exact identity, URL, then fuzzy matching."""
     unique: list[Product] = []
@@ -178,7 +151,7 @@ def deduplicate_products(products: Iterable[Product]) -> list[Product]:
             existing = url_index.get(url_key)
 
         if existing is not None:
-            unique[existing] = _prefer(unique[existing], product)
+            unique[existing] = prefer_product(unique[existing], product)
             exact_index[exact_key] = existing
             if url_key:
                 url_index[url_key] = existing
@@ -193,7 +166,7 @@ def deduplicate_products(products: Iterable[Product]) -> list[Product]:
             None,
         )
         if fuzzy_index is not None:
-            unique[fuzzy_index] = _prefer(unique[fuzzy_index], product)
+            unique[fuzzy_index] = prefer_product(unique[fuzzy_index], product)
             exact_index[exact_key] = fuzzy_index
             if url_key:
                 url_index[url_key] = fuzzy_index

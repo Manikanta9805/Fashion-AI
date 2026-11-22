@@ -39,13 +39,26 @@ from app.models.discovery_run import (
     DiscoveryRunListResponse,
     DiscoveryRunStatus,
     DiscoveryRunSummary,
+    NormalizationDiagnostic,
     SortOption,
 )
-from app.models.product import Product, ProductListResponse, ProductRead
+from app.models.product import (
+    Product,
+    ProductListResponse,
+    ProductRead,
+    ProductSnapshot,
+)
 from app.pipeline.deduplicate import deduplicate_products
 from app.pipeline.filters import filter_products
-from app.pipeline.normalize import normalize_category, normalize_products
+from app.pipeline.normalize import (
+    MAX_NORMALIZATION_DIAGNOSTICS,
+    MAX_NORMALIZATION_REASON_LENGTH,
+    NormalizationIssue,
+    normalize_category,
+    normalize_products,
+)
 from app.pipeline.ranking import rank_deals
+from app.pipeline.representative import select_by_identity
 from app.pipeline.scoring import DEFAULT_WEIGHTS, ScoringWeights, score_products
 from app.sources import get_source
 from app.sources.base import ProductSource
@@ -101,9 +114,15 @@ class DiscoveryService:
             ranked = rank_deals(scored, request.sort_by)
 
             # Persist the normalized catalog (including filtered-out products)
-            # and the scored deals for this run.
-            self.product_repo.upsert_many(products)
+            # and the scored deals for this run. Pin the exact product version
+            # selected by the pipeline for each deal so repository-side duplicate
+            # selection can never replace it with a different copy.
+            deal_products = {deal.product.id: deal.product for deal in ranked}
+            self.product_repo.upsert_many(
+                select_by_identity(products, overrides=deal_products)
+            )
             deal_records = self.deal_repo.replace_for_run(run_id, ranked)
+            diagnostics = _bounded_diagnostics(issues)
 
             run = self.run_repo.get(run_id)
             if run is None:  # pragma: no cover - defensive
@@ -111,24 +130,20 @@ class DiscoveryService:
             self.run_repo.complete(
                 run,
                 collected=len(raw_products),
+                normalized=len(products),
                 after_filtering=len(filtered),
                 unique=len(unique),
+                scored=len(scored),
                 deals=len(ranked),
+                normalization_issue_count=len(issues),
+                normalization_diagnostics=[
+                    diagnostic.model_dump(mode="json") for diagnostic in diagnostics
+                ],
             )
             self.session.commit()
         except Exception as exc:
             self._mark_failed(run_id, str(exc))
             raise
-
-        deal_ids = {record.product_id: record.id for record in deal_records}
-        top_deals = [
-            DealRead.from_deal(
-                deal,
-                deal_id=deal_ids.get(deal.product.id),
-                rank=rank,
-            )
-            for rank, deal in enumerate(ranked[: request.limit], start=1)
-        ]
 
         return DiscoveryResponse(
             run_id=run_id,
@@ -140,8 +155,18 @@ class DiscoveryService:
             total_products_after_filtering=len(filtered),
             total_unique_products=len(unique),
             total_deals=len(ranked),
+            total_products_fetched=len(raw_products),
+            total_products_normalized=len(products),
+            total_products_filtered=len(filtered),
+            total_products_deduplicated=len(unique),
+            total_products_scored=len(scored),
             normalization_issues=len(issues),
-            deals=top_deals,
+            normalization_issue_count=len(issues),
+            normalization_diagnostics=diagnostics,
+            deals=[
+                _deal_read_from_record(record)
+                for record in deal_records[: request.limit]
+            ],
         )
 
     def _resolve_sources(self, request: DiscoveryRequest) -> list[ProductSource]:
@@ -220,6 +245,7 @@ class DiscoveryService:
             **summary.model_dump(),
             request=request,
             deals=[_deal_read_from_record(record) for record in deal_records],
+            normalization_diagnostics=_stored_diagnostics(record),
         )
 
     def list_products(
@@ -304,24 +330,78 @@ class DiscoveryService:
         if record is None:
             raise DealNotFoundError(f"Deal '{deal_id}' was not found.")
 
-        product = Product.model_validate(record.product)
+        if record.product_snapshot:
+            snapshot = ProductSnapshot.model_validate(record.product_snapshot)
+            product_url = snapshot.product_url
+            product_id = snapshot.id
+            source = snapshot.source
+        else:
+            product = Product.model_validate(record.product)
+            product_url = product.product_url
+            product_id = product.id
+            source = product.source
+
         link = self.affiliate_generator.generate(
-            product.product_url,
-            product_id=product.id,
-            source=product.source,
+            product_url,
+            product_id=product_id,
+            source=source,
         )
         return AffiliateLinkResponse(
             **link.model_dump(),
             deal_id=record.id,
-            product_id=product.id,
+            product_id=product_id,
         )
 
 
+def _bounded_diagnostics(
+    issues: list[NormalizationIssue],
+) -> list[NormalizationDiagnostic]:
+    """Return at most a small, safe window of normalization failures."""
+    return [
+        NormalizationDiagnostic(
+            source=issue.source[:100],
+            source_product_id=(
+                issue.source_product_id[:200]
+                if issue.source_product_id is not None
+                else None
+            ),
+            reason=issue.reason[:MAX_NORMALIZATION_REASON_LENGTH],
+        )
+        for issue in issues[:MAX_NORMALIZATION_DIAGNOSTICS]
+    ]
+
+
+def _stored_diagnostics(record: object) -> list[NormalizationDiagnostic]:
+    raw_diagnostics = getattr(record, "normalization_diagnostics", None) or []
+    if not isinstance(raw_diagnostics, list):
+        return []
+    diagnostics: list[NormalizationDiagnostic] = []
+    for raw in raw_diagnostics[:MAX_NORMALIZATION_DIAGNOSTICS]:
+        try:
+            diagnostics.append(NormalizationDiagnostic.model_validate(raw))
+        except Exception:  # pragma: no cover - defensive against old/corrupt JSON
+            continue
+    return diagnostics
+
+
 def _deal_read_from_record(record: DealRecord) -> DealRead:
+    breakdown = ScoreBreakdown.model_validate(record.score_breakdown)
+    if record.product_snapshot:
+        snapshot = ProductSnapshot.model_validate(record.product_snapshot)
+        return DealRead.from_snapshot(
+            snapshot,
+            deal_score=record.deal_score,
+            score_breakdown=breakdown,
+            deal_id=record.id,
+            rank=record.rank,
+        )
+
+    # Backward compatibility for deals created before snapshots existed. New
+    # runs always write a snapshot; existing rows should be migrated/re-run.
     product = Product.model_validate(record.product)
     deal = Deal(
         product=product,
         deal_score=record.deal_score,
-        score_breakdown=ScoreBreakdown.model_validate(record.score_breakdown),
+        score_breakdown=breakdown,
     )
     return DealRead.from_deal(deal, deal_id=record.id, rank=record.rank)

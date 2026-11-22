@@ -15,16 +15,19 @@ data.
 - Product source abstraction (`app/sources/base.py`)
 - Deterministic mock catalog (`app/sources/mock.py`)
 - Placeholder marketplace adapters (`myntra.py`, `ajio.py`, `flipkart.py`)
-- Product normalization, price parsing and discount calculation
+- Product normalization, explicit INR currency validation, price parsing and discount calculation
 - Configurable discovery filters
 - Duplicate detection by source ID, canonical URL, and conservative similarity
+- Consistent duplicate-representative selection across the pipeline and persistence
 - Transparent rule-based deal scoring (0–100)
 - Ranking by score, discount, rating, or popularity
+- Historical product snapshots stored with each deal
+- Bounded normalization diagnostics with source identity and rejection reasons
 - SQLAlchemy 2.x persistence with SQLite by default
 - PostgreSQL configuration through `DATABASE_URL`
 - Discovery run management and query endpoints
 - Passthrough affiliate-link abstraction with an explicit “not monetized” flag
-- 69 unit/integration tests, including API tests
+- 80 unit/integration tests, including API tests
 
 ## Out of scope (not implemented)
 
@@ -45,12 +48,12 @@ DiscoveryService.run_discovery()
         |
         +--> resolve sources (mock / placeholders)
         +--> source.fetch_products(request) -> SourceProduct[]
-        +--> normalize_products() -> Product[]
+        +--> normalize_products() -> Product[] + bounded diagnostics
         +--> filter_products() -> eligible Product[]
         +--> deduplicate_products() -> unique Product[]
         +--> score_products() -> Deal[]
         +--> rank_deals() -> ranked Deal[]
-        +--> persist products, run counters, deal scores
+        +--> persist latest products, run counters, deal scores + product snapshots
         +--> DiscoveryResponse
 ```
 
@@ -79,8 +82,9 @@ app/
     __init__.py            Source registry
 
   pipeline/
-    normalize.py           Text/price/rating/size normalization
+    normalize.py           Text/price/rating/size/currency normalization
     filters.py             DiscoveryRequest filtering
+    representative.py      Shared duplicate representative selection
     deduplicate.py         Exact, URL and conservative fuzzy dedupe
     scoring.py             Configurable rule-based scoring
     ranking.py             Sorting and final duplicate guard
@@ -184,7 +188,50 @@ $env:DATABASE_URL = "postgresql+psycopg://fashion_user:change_me@localhost:5432/
 ```
 
 The app calls `Base.metadata.create_all()` at startup. This is sufficient for a
-new local database; production schema migrations (Alembic) are out of scope.
+new local database, but **`create_all()` does not alter existing tables**. If you
+already have a `fashion_deals.db` from an earlier version, either delete it for
+local development or apply the migration SQL below.
+
+### Schema migration for an existing database
+
+The current schema adds:
+
+- `products.currency`
+- `discovery_runs.total_products_normalized`
+- `discovery_runs.total_products_scored`
+- `discovery_runs.normalization_issue_count`
+- `discovery_runs.normalization_diagnostics`
+- `deals.product_snapshot`
+- `deals.snapshot_category`
+- `deals.snapshot_currency`
+- `deals.snapshot_discount_percentage`
+- `deals.snapshot_rating`
+- `deals.snapshot_review_count`
+
+Example SQL (works for SQLite; PostgreSQL accepts the same `JSON` columns):
+
+```sql
+ALTER TABLE products ADD COLUMN currency VARCHAR(3) NOT NULL DEFAULT 'INR';
+
+ALTER TABLE discovery_runs ADD COLUMN total_products_normalized INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE discovery_runs ADD COLUMN total_products_scored INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE discovery_runs ADD COLUMN normalization_issue_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE discovery_runs ADD COLUMN normalization_diagnostics JSON;
+
+ALTER TABLE deals ADD COLUMN product_snapshot JSON;
+ALTER TABLE deals ADD COLUMN snapshot_category VARCHAR(100);
+ALTER TABLE deals ADD COLUMN snapshot_currency VARCHAR(3);
+ALTER TABLE deals ADD COLUMN snapshot_discount_percentage FLOAT;
+ALTER TABLE deals ADD COLUMN snapshot_rating FLOAT;
+ALTER TABLE deals ADD COLUMN snapshot_review_count INTEGER;
+
+CREATE INDEX ix_deals_snapshot_category ON deals (snapshot_category);
+```
+
+Existing deals have no snapshot and therefore fall back to their current product
+row for backward compatibility. Run discovery again to create snapshot-backed
+deals. Existing products receive the `INR` default because a missing historical
+currency cannot be inferred safely. Alembic is still out of scope for this MVP.
 
 ## Run the backend
 
@@ -206,7 +253,7 @@ python -m pytest
 The suite uses in-memory SQLite and the mock source only. It never accesses real
 e-commerce websites.
 
-Current result: **69 passed**.
+Current result: **80 passed**.
 
 ## API endpoints
 
@@ -251,7 +298,14 @@ Example response (values from the mock catalog; abbreviated):
   "total_products_after_filtering": 22,
   "total_unique_products": 19,
   "total_deals": 19,
+  "total_products_fetched": 29,
+  "total_products_normalized": 29,
+  "total_products_filtered": 22,
+  "total_products_deduplicated": 19,
+  "total_products_scored": 19,
   "normalization_issues": 0,
+  "normalization_issue_count": 0,
+  "normalization_diagnostics": [],
   "deals": [
     {
       "deal_id": 1,
@@ -261,6 +315,7 @@ Example response (values from the mock catalog; abbreviated):
       "brand": "Roadster",
       "category": "shirts",
       "source": "mock",
+      "currency": "INR",
       "current_price": 479.0,
       "original_price": 1499.0,
       "discount_percentage": 68.05,
@@ -269,6 +324,7 @@ Example response (values from the mock catalog; abbreviated):
       "available_sizes": ["S", "M", "L", "XL"],
       "product_url": "https://mock-fashion.example/products/roadster-men-s-casual-check-shirt-mock-shirt-001",
       "image_url": "https://images.mock-fashion.example/roadster-men-s-casual-check-shirt-mock-shirt-001.jpg",
+      "observed_at": "2026-11-20T10:24:00Z",
       "deal_score": 84.73,
       "score_breakdown": {
         "discount": 85.06,
@@ -353,6 +409,31 @@ Limitations:
 - Fuzzy matching is O(n²) and intended for the current catalog size.
 - Near-duplicates with substantially different titles may remain.
 
+When duplicates are collapsed, one deterministic representative is selected:
+data completeness first, then discount, rating, review count, and finally lower
+price. The same helper (`app/pipeline/representative.py`) is used by the pipeline
+and by `ProductRepository.upsert_many()`. The discovery service additionally
+pins the exact representative that was scored, so persistence cannot replace it
+with a different copy of the same product ID.
+
+## Currency handling
+
+Products carry an explicit ISO-style currency code. The current MVP supports
+**INR only**, and the mock source declares `currency: "INR"` explicitly.
+Normalization rejects a missing or unsupported currency before filtering or
+scoring. There is no currency conversion and no exchange-rate dependency.
+
+## Historical deal snapshots
+
+Every new deal stores an immutable `ProductSnapshot` containing the fields used
+for scoring and display: source identity, title, brand, category, currency,
+current/original price, discount, rating, review count, sizes, URLs, and observed
+timestamp. Deal list/detail responses and affiliate-link generation read this
+snapshot. The `products` table continues to hold the latest known product state.
+
+Pre-snapshot deals fall back to the current product row for backward
+compatibility; re-running discovery creates snapshot-backed deals.
+
 ## Affiliate links
 
 `app/affiliate/link_generator.py` defines the extension point. The only
@@ -374,8 +455,9 @@ configure credentials through environment variables — never source code.
    official access).
 3. Set `name`, `display_name`, and `is_integrated`.
 4. Implement `fetch_products(request) -> list[SourceProduct]`.
-5. Register the class in `SOURCE_REGISTRY` in `app/sources/__init__.py`.
-6. Add normalization/filter/API tests using fixture data.
+5. Set an explicit supported `currency` on every source product (currently `INR`).
+6. Register the class in `SOURCE_REGISTRY` in `app/sources/__init__.py`.
+7. Add normalization/filter/API tests using fixture data.
 
 Use only an official API, an affiliate product feed, or a permitted data
 provider. Do not add unauthorized scraping or anti-bot bypasses. The core
@@ -388,7 +470,12 @@ pipeline does not need to change when a real adapter is added.
 - Myntra, AJIO, and Flipkart are placeholders and return HTTP 422
   (`source_not_available`) until official integrations are configured.
 - The affiliate integration is passthrough only.
-- No authentication, rate limiting, or schema migrations yet.
+- No authentication or rate limiting.
+- No Alembic migration framework; existing databases require the documented SQL
+  migration or a fresh database.
+- Only INR is supported. There is no currency conversion.
+- Pre-snapshot deals fall back to the current product row; re-run discovery to
+  create snapshot-backed deals.
 - SQLite is the default; PostgreSQL is supported through `DATABASE_URL` but not
   exercised by the test suite.
 - The mock catalog is synthetic and exists only to test the pipeline.

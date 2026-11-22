@@ -48,6 +48,7 @@ def _item(
         "title": title,
         "brand": brand,
         "category": category,
+        "currency": "INR",
         "current_price": current_price,
         "original_price": original_price,
         "rating": rating,

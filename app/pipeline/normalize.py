@@ -13,9 +13,12 @@ from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import ValidationError
 
-from app.models.product import Product, SourceProduct
+from app.models.product import SUPPORTED_CURRENCIES, Product, SourceProduct
 
 logger = logging.getLogger(__name__)
+
+MAX_NORMALIZATION_REASON_LENGTH = 300
+MAX_NORMALIZATION_DIAGNOSTICS = 20
 
 
 class NormalizationError(ValueError):
@@ -27,6 +30,22 @@ class NormalizationIssue:
     source: str
     source_product_id: str | None
     reason: str
+
+
+def _truncate_reason(reason: str) -> str:
+    """Keep diagnostic reasons short and free of unbounded source payloads."""
+    cleaned = " ".join(str(reason).split())
+    return cleaned[:MAX_NORMALIZATION_REASON_LENGTH]
+
+
+def _validation_error_reason(exc: ValidationError) -> str:
+    """Summarize validation failures without echoing raw input values."""
+    parts: list[str] = []
+    for error in exc.errors():
+        location = ".".join(str(part) for part in error.get("loc", ()))
+        message = str(error.get("msg", "invalid value"))
+        parts.append(f"{location}: {message}" if location else message)
+    return _truncate_reason("; ".join(parts))
 
 
 # Canonical category names keep filters predictable across sources.
@@ -212,8 +231,8 @@ def build_product_id(source: str, source_product_id: str) -> str:
 def normalize_product(raw: SourceProduct) -> Product:
     """Normalize a single source product.
 
-    Missing optional fields are preserved as ``None``/empty values. Only
-    products lacking required identity or price data raise.
+    Missing optional fields are preserved as ``None``/empty values. Products
+    lacking required identity, currency, or price data raise.
     """
     source = clean_text(raw.source)
     source_product_id = clean_text(raw.source_product_id)
@@ -223,6 +242,16 @@ def normalize_product(raw: SourceProduct) -> Product:
     if not source or not source_product_id or not title or not product_url:
         raise NormalizationError(
             "source, source_product_id, title and product_url are required"
+        )
+
+    currency = clean_text(raw.currency)
+    if currency is None:
+        raise NormalizationError("currency is required (for example INR)")
+    currency = currency.upper()
+    if currency not in SUPPORTED_CURRENCIES:
+        supported = ", ".join(sorted(SUPPORTED_CURRENCIES))
+        raise NormalizationError(
+            f"unsupported currency '{currency}'; supported currencies: {supported}"
         )
 
     current_price = parse_decimal(raw.current_price)
@@ -247,6 +276,7 @@ def normalize_product(raw: SourceProduct) -> Product:
             title=title,
             brand=normalize_brand(raw.brand),
             category=normalize_category(raw.category),
+            currency=currency,
             current_price=current_price,
             original_price=original_price,
             discount_percentage=0.0,
@@ -258,7 +288,9 @@ def normalize_product(raw: SourceProduct) -> Product:
             observed_at=observed_at,
         )
     except ValidationError as exc:
-        raise NormalizationError(f"invalid product data: {exc}") from exc
+        raise NormalizationError(
+            f"invalid product data: {_validation_error_reason(exc)}"
+        ) from exc
 
 
 def normalize_products(
@@ -275,7 +307,7 @@ def normalize_products(
             issue = NormalizationIssue(
                 source=raw.source,
                 source_product_id=raw.source_product_id,
-                reason=str(exc),
+                reason=_truncate_reason(str(exc)),
             )
             issues.append(issue)
             logger.warning(

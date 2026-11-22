@@ -28,6 +28,7 @@ def _raw(**overrides) -> SourceProduct:
         "title": "  Men's   Shirt ",
         "brand": "  roadster ",
         "category": "T-Shirts",
+        "currency": "INR",
         "current_price": "₹1,499.00",
         "original_price": "₹2,999.00",
         "rating": "4.5",
@@ -45,6 +46,7 @@ def test_normalizes_realistic_source_payload() -> None:
     assert product.title == "Men's Shirt"
     assert product.brand == "Roadster"
     assert product.category == "t-shirts"
+    assert product.currency == "INR"
     assert product.current_price == Decimal("1499.00")
     assert product.original_price == Decimal("2999.00")
     assert product.discount_percentage == 50.02
@@ -78,6 +80,21 @@ def test_invalid_current_price_raises() -> None:
         normalize_product(_raw(current_price="not a price"))
 
 
+def test_missing_currency_is_rejected() -> None:
+    with pytest.raises(NormalizationError, match="currency is required"):
+        normalize_product(_raw(currency=None))
+
+
+def test_unsupported_currency_is_rejected() -> None:
+    with pytest.raises(NormalizationError, match="unsupported currency 'USD'"):
+        normalize_product(_raw(currency="USD"))
+
+
+def test_currency_is_case_insensitive_and_normalized() -> None:
+    product = normalize_product(_raw(currency="inr"))
+    assert product.currency == "INR"
+
+
 def test_missing_required_identity_raises() -> None:
     with pytest.raises(NormalizationError):
         normalize_product(_raw(product_url="not-a-url"))
@@ -90,6 +107,30 @@ def test_normalize_products_reports_bad_rows_and_keeps_good_rows() -> None:
     assert len(products) == 1
     assert len(issues) == 1
     assert issues[0].source_product_id == "2"
+
+
+def test_normalize_products_continues_after_multiple_invalid_rows() -> None:
+    products, issues = normalize_products(
+        [
+            _raw(source_product_id="good-1"),
+            _raw(source_product_id="bad-price", current_price="not a price"),
+            _raw(source_product_id="bad-currency", currency="USD"),
+            _raw(source_product_id="missing-currency", currency=None),
+            _raw(source_product_id="good-2"),
+        ]
+    )
+
+    assert {product.source_product_id for product in products} == {
+        "good-1",
+        "good-2",
+    }
+    assert {issue.source_product_id for issue in issues} == {
+        "bad-price",
+        "bad-currency",
+        "missing-currency",
+    }
+    assert all(issue.source == "mock" for issue in issues)
+    assert all(issue.reason for issue in issues)
 
 
 def test_discount_calculation() -> None:

@@ -39,6 +39,16 @@ def test_negative_price_is_rejected() -> None:
         make_product(current_price=Decimal("-1.00"))
 
 
+def test_currency_is_explicit_and_validated() -> None:
+    assert make_product(currency="inr").currency == "INR"
+
+    with pytest.raises(ValidationError):
+        make_product(currency="USD")
+
+    with pytest.raises(ValidationError):
+        make_product(currency=None)
+
+
 def test_invalid_rating_is_rejected() -> None:
     with pytest.raises(ValidationError):
         make_product(rating=5.5)

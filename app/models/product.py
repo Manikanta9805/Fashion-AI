@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 PRICE_QUANT = Decimal("0.01")
+SUPPORTED_CURRENCIES = frozenset({"INR"})
 
 
 class Product(BaseModel):
@@ -23,6 +24,7 @@ class Product(BaseModel):
     title: str = Field(min_length=1, max_length=500)
     brand: str | None = Field(default=None, max_length=200)
     category: str | None = Field(default=None, max_length=100)
+    currency: str = Field(min_length=3, max_length=3)
     current_price: Decimal = Field(ge=0, decimal_places=2)
     original_price: Decimal | None = Field(default=None, ge=0, decimal_places=2)
     discount_percentage: float = Field(default=0.0, ge=0, le=100)
@@ -32,6 +34,21 @@ class Product(BaseModel):
     product_url: str = Field(min_length=1)
     image_url: str | None = None
     observed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _validate_currency(cls, value: Any) -> str:
+        if value is None:
+            raise ValueError("currency is required")
+        currency = str(value).strip().upper()
+        if not currency:
+            raise ValueError("currency is required")
+        if currency not in SUPPORTED_CURRENCIES:
+            supported = ", ".join(sorted(SUPPORTED_CURRENCIES))
+            raise ValueError(
+                f"unsupported currency '{currency}'; supported currencies: {supported}"
+            )
+        return currency
 
     @field_validator("current_price", "original_price", mode="before")
     @classmethod
@@ -123,6 +140,7 @@ class SourceProduct(BaseModel):
     title: str = Field(min_length=1)
     brand: str | None = None
     category: str | None = None
+    currency: str | None = None
     current_price: Any = None
     original_price: Any = None
     rating: Any = None
@@ -131,6 +149,40 @@ class SourceProduct(BaseModel):
     product_url: str = Field(min_length=1)
     image_url: str | None = None
     observed_at: datetime | None = None
+
+
+class ProductSnapshot(BaseModel):
+    """Immutable copy of the product fields used to score and display a deal.
+
+    Snapshots are stored with each deal so later catalog refreshes cannot change
+    the meaning of a historical score or its displayed prices.
+    """
+
+    model_config = ConfigDict(str_strip_whitespace=True, from_attributes=True)
+
+    id: str
+    source: str
+    source_product_id: str
+    title: str
+    brand: str | None = None
+    category: str | None = None
+    currency: str
+    current_price: Decimal
+    original_price: Decimal | None = None
+    discount_percentage: float
+    rating: float | None = None
+    review_count: int | None = None
+    available_sizes: list[str] = Field(default_factory=list)
+    product_url: str
+    image_url: str | None = None
+    observed_at: datetime
+
+    @classmethod
+    def from_product(cls, product: Product) -> "ProductSnapshot":
+        return cls(**product.model_dump())
+
+    def to_product(self) -> Product:
+        return Product.model_validate(self.model_dump())
 
 
 class ProductRead(BaseModel):
@@ -144,6 +196,7 @@ class ProductRead(BaseModel):
     title: str
     brand: str | None = None
     category: str | None = None
+    currency: str = "INR"
     current_price: float
     original_price: float | None = None
     discount_percentage: float
@@ -163,6 +216,7 @@ class ProductRead(BaseModel):
             title=product.title,
             brand=product.brand,
             category=product.category,
+            currency=product.currency,
             current_price=float(product.current_price),
             original_price=(
                 float(product.original_price)

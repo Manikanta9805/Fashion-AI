@@ -26,6 +26,16 @@ class DiscoveryRunStatus(str, Enum):
     failed = "failed"
 
 
+class NormalizationDiagnostic(BaseModel):
+    """Bounded, non-secret explanation of a rejected source product."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    source: str = Field(min_length=1, max_length=100)
+    source_product_id: str | None = Field(default=None, max_length=200)
+    reason: str = Field(min_length=1, max_length=300)
+
+
 class DiscoveryRequest(BaseModel):
     """User-supplied discovery criteria.
 
@@ -107,22 +117,43 @@ class DiscoveryRunSummary(BaseModel):
     total_products_after_filtering: int
     total_unique_products: int
     total_deals: int
+    total_products_fetched: int = 0
+    total_products_normalized: int = 0
+    total_products_filtered: int = 0
+    total_products_deduplicated: int = 0
+    total_products_scored: int = 0
+    normalization_issue_count: int = 0
     created_at: datetime
     completed_at: datetime | None = None
     error_message: str | None = None
 
     @classmethod
     def from_record(cls, record: Any) -> "DiscoveryRunSummary":
+        collected = int(record.total_products_collected or 0)
+        after_filtering = int(record.total_products_after_filtering or 0)
+        unique = int(record.total_unique_products or 0)
         return cls(
             id=record.id,
             status=record.status,
             sources=list(record.sources or []),
             category=record.category,
             sort_by=record.sort_by,
-            total_products_collected=record.total_products_collected,
-            total_products_after_filtering=record.total_products_after_filtering,
-            total_unique_products=record.total_unique_products,
-            total_deals=record.total_deals,
+            total_products_collected=collected,
+            total_products_after_filtering=after_filtering,
+            total_unique_products=unique,
+            total_deals=int(record.total_deals or 0),
+            total_products_fetched=collected,
+            total_products_normalized=int(
+                getattr(record, "total_products_normalized", 0) or 0
+            ),
+            total_products_filtered=after_filtering,
+            total_products_deduplicated=unique,
+            total_products_scored=int(
+                getattr(record, "total_products_scored", 0) or 0
+            ),
+            normalization_issue_count=int(
+                getattr(record, "normalization_issue_count", 0) or 0
+            ),
             created_at=record.created_at,
             completed_at=record.completed_at,
             error_message=record.error_message,
@@ -132,6 +163,9 @@ class DiscoveryRunSummary(BaseModel):
 class DiscoveryRunDetail(DiscoveryRunSummary):
     request: DiscoveryRequest
     deals: list[DealRead] = Field(default_factory=list)
+    normalization_diagnostics: list[NormalizationDiagnostic] = Field(
+        default_factory=list
+    )
 
 
 class DiscoveryRunListResponse(BaseModel):
@@ -152,5 +186,14 @@ class DiscoveryResponse(BaseModel):
     total_products_after_filtering: int
     total_unique_products: int
     total_deals: int
+    total_products_fetched: int = 0
+    total_products_normalized: int = 0
+    total_products_filtered: int = 0
+    total_products_deduplicated: int = 0
+    total_products_scored: int = 0
     normalization_issues: int = 0
+    normalization_issue_count: int = 0
+    normalization_diagnostics: list[NormalizationDiagnostic] = Field(
+        default_factory=list
+    )
     deals: list[DealRead]

@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import datetime
 from decimal import Decimal
+from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.database.tables import (
@@ -17,7 +18,8 @@ from app.database.tables import (
 )
 from app.models.deal import Deal
 from app.models.discovery_run import DiscoveryRequest
-from app.models.product import Product
+from app.models.product import Product, ProductSnapshot
+from app.pipeline.representative import select_by_identity
 
 
 def _pages(total: int, page_size: int) -> int:
@@ -31,17 +33,12 @@ class ProductRepository:
     def upsert_many(self, products: Iterable[Product]) -> int:
         """Insert new products and refresh existing rows by deterministic ID.
 
-        A source feed can contain the same product ID more than once. Keep one
-        representative per internal ID so the unique constraint is respected.
+        A source feed can contain the same product ID more than once. The same
+        representative-selection helper used by the pipeline is applied here,
+        so persistence never independently chooses a different duplicate.
         """
-        by_id: dict[str, Product] = {}
-        for product in products:
-            existing = by_id.get(product.id)
-            if existing is None or product.discount_percentage > existing.discount_percentage:
-                by_id[product.id] = product
-
         count = 0
-        for product in by_id.values():
+        for product in select_by_identity(products):
             record = self.session.get(ProductRecord, product.id)
             if record is None:
                 record = ProductRecord(
@@ -51,6 +48,7 @@ class ProductRepository:
                     title=product.title,
                     brand=product.brand,
                     category=product.category,
+                    currency=product.currency,
                     current_price=product.current_price,
                     original_price=product.original_price,
                     discount_percentage=product.discount_percentage,
@@ -66,6 +64,7 @@ class ProductRepository:
                 record.title = product.title
                 record.brand = product.brand
                 record.category = product.category
+                record.currency = product.currency
                 record.current_price = product.current_price
                 record.original_price = product.original_price
                 record.discount_percentage = product.discount_percentage
@@ -156,15 +155,23 @@ class DiscoveryRunRepository:
         record: DiscoveryRunRecord,
         *,
         collected: int,
+        normalized: int,
         after_filtering: int,
         unique: int,
+        scored: int,
         deals: int,
+        normalization_issue_count: int = 0,
+        normalization_diagnostics: list[dict[str, Any]] | None = None,
     ) -> None:
         record.status = "completed"
         record.total_products_collected = collected
+        record.total_products_normalized = normalized
         record.total_products_after_filtering = after_filtering
         record.total_unique_products = unique
+        record.total_products_scored = scored
         record.total_deals = deals
+        record.normalization_issue_count = normalization_issue_count
+        record.normalization_diagnostics = list(normalization_diagnostics or [])
         record.completed_at = utcnow()
         record.error_message = None
         self.session.flush()
@@ -204,12 +211,19 @@ class DealRepository:
         self.session.execute(delete(DealRecord).where(DealRecord.run_id == run_id))
         records: list[DealRecord] = []
         for rank, deal in enumerate(deals, start=1):
+            snapshot = ProductSnapshot.from_product(deal.product)
             record = DealRecord(
                 run_id=run_id,
                 product_id=deal.product.id,
                 deal_score=deal.deal_score,
                 score_breakdown=deal.score_breakdown.model_dump(),
                 rank=rank,
+                product_snapshot=snapshot.model_dump(mode="json"),
+                snapshot_category=snapshot.category,
+                snapshot_currency=snapshot.currency,
+                snapshot_discount_percentage=snapshot.discount_percentage,
+                snapshot_rating=snapshot.rating,
+                snapshot_review_count=snapshot.review_count,
                 created_at=utcnow(),
             )
             self.session.add(record)
@@ -253,18 +267,37 @@ class DealRepository:
         category: str | None = None,
         sort_by: str = "score",
     ) -> tuple[list[DealRecord], int, int]:
+        # New deals always have snapshots. The fallback to ProductRecord is only
+        # for pre-snapshot rows created before this schema change.
+        has_snapshot = DealRecord.product_snapshot.is_not(None)
+        snapshot_category = case(
+            (has_snapshot, DealRecord.snapshot_category),
+            else_=ProductRecord.category,
+        )
+        snapshot_discount = case(
+            (has_snapshot, DealRecord.snapshot_discount_percentage),
+            else_=ProductRecord.discount_percentage,
+        )
+        snapshot_rating = case(
+            (has_snapshot, DealRecord.snapshot_rating),
+            else_=ProductRecord.rating,
+        )
+        snapshot_review_count = case(
+            (has_snapshot, DealRecord.snapshot_review_count),
+            else_=ProductRecord.review_count,
+        )
+
         filters = []
         if run_id is not None:
             filters.append(DealRecord.run_id == run_id)
         if min_score is not None:
             filters.append(DealRecord.deal_score >= min_score)
         if category is not None:
-            filters.append(ProductRecord.category == category)
+            filters.append(snapshot_category == category)
 
         join_clause = DealRecord.product_id == ProductRecord.id
-        count_stmt = (
-            select(func.count(DealRecord.id))
-            .join(ProductRecord, join_clause)
+        count_stmt = select(func.count(DealRecord.id)).outerjoin(
+            ProductRecord, join_clause
         )
         if filters:
             count_stmt = count_stmt.where(*filters)
@@ -272,7 +305,7 @@ class DealRepository:
 
         stmt = (
             select(DealRecord)
-            .join(ProductRecord, join_clause)
+            .outerjoin(ProductRecord, join_clause)
             .options(joinedload(DealRecord.product))
         )
         if filters:
@@ -280,25 +313,25 @@ class DealRepository:
 
         if sort_by == "discount":
             stmt = stmt.order_by(
-                ProductRecord.discount_percentage.desc(),
+                snapshot_discount.desc(),
                 DealRecord.deal_score.desc(),
                 DealRecord.id,
             )
         elif sort_by == "rating":
             stmt = stmt.order_by(
-                ProductRecord.rating.is_(None),
-                ProductRecord.rating.desc(),
-                ProductRecord.review_count.is_(None),
-                ProductRecord.review_count.desc(),
+                snapshot_rating.is_(None),
+                snapshot_rating.desc(),
+                snapshot_review_count.is_(None),
+                snapshot_review_count.desc(),
                 DealRecord.deal_score.desc(),
                 DealRecord.id,
             )
         elif sort_by == "popularity":
             stmt = stmt.order_by(
-                ProductRecord.review_count.is_(None),
-                ProductRecord.review_count.desc(),
-                ProductRecord.rating.is_(None),
-                ProductRecord.rating.desc(),
+                snapshot_review_count.is_(None),
+                snapshot_review_count.desc(),
+                snapshot_rating.is_(None),
+                snapshot_rating.desc(),
                 DealRecord.deal_score.desc(),
                 DealRecord.id,
             )
@@ -309,9 +342,6 @@ class DealRepository:
                 DealRecord.id,
             )
 
-        stmt = (
-            stmt.offset((page - 1) * page_size)
-            .limit(page_size)
-        )
+        stmt = stmt.offset((page - 1) * page_size).limit(page_size)
         records = list(self.session.scalars(stmt))
         return records, total, _pages(total, page_size)

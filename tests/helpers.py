@@ -18,6 +18,7 @@ def make_product(product_id: str = "p1", **overrides: Any) -> Product:
         "title": "Men's Casual Shirt",
         "brand": "Roadster",
         "category": "shirts",
+        "currency": "INR",
         "current_price": Decimal("499.00"),
         "original_price": Decimal("1499.00"),
         "rating": 4.3,
