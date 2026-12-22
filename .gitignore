@@ -16,3 +16,5 @@ venv/
 Thumbs.db
 .idea/
 .vscode/
+.env.*
+!.env.example
